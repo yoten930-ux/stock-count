@@ -708,6 +708,66 @@
     }
     function safeScannedItems() { return (Array.isArray(scannedItems) ? scannedItems : Object.values(scannedItems || {})).filter(Boolean); }
     function isUncountedVal(val) { return val === null || val === undefined || val === ''; }
+    function getNonEmptyZoneSet(items = null) {
+        const list = items ? items : safeScannedItems();
+        const zSet = new Set();
+        list.forEach(i => { if (i && i.zone) zSet.add(i.zone); });
+        return zSet;
+    }
+    function hasZoneAuditRecord(z) {
+        const zStat = zoneStatus && zoneStatus[z];
+        if (!isPlainObject(zStat)) return false;
+        return hasValidSig(zStat.sign_zoneInitial)
+            || hasValidSig(zStat.sign_zoneRecount)
+            || hasValidSig(zStat.sign_zoneRandom)
+            || (Array.isArray(zStat.signatureHistory) && zStat.signatureHistory.length > 0)
+            || (isPlainObject(zStat.samplingMeta) && Object.keys(zStat.samplingMeta).length > 0)
+            || Boolean(zStat.completedAt);
+    }
+    function isTemplatePlaceholder(val) {
+        const s = String(val === null || val === undefined ? '' : val).trim();
+        return s === '' || s === '0' || s === '-' || s === '—' || s === '－' || s.startsWith('#');
+    }
+    function classifyMissingCodeRow(row, cols) {
+        const cells = (row || []).map(c => String(c === null || c === undefined ? '' : c).trim());
+        const hasTotalKeyword = cells.some(s => /^(合計|總計|小計|total|subtotal|sum)(\s*[:：]|$)/i.test(s) || s.includes('合計') || s.includes('總計') || s.includes('小計'));
+        if (hasTotalKeyword) return 'total';
+
+        const nameVal = cols.nameColIdx !== -1 ? (cells[cols.nameColIdx] || '') : '';
+        const unitVal = cols.unitColIdx !== -1 ? (cells[cols.unitColIdx] || '') : '';
+        const noteVal = cols.noteColIdx !== -1 ? (cells[cols.noteColIdx] || '') : '';
+        const seqVal = cols.seqColIdx !== -1 ? (cells[cols.seqColIdx] || '') : '';
+
+        if (!isTemplatePlaceholder(nameVal)) return 'error';
+
+        const metaIdx = new Set([cols.itemColIdx, cols.nameColIdx, cols.unitColIdx, cols.noteColIdx, cols.seqColIdx]);
+        let hasNonZeroOtherNum = false;
+        let hasOtherText = false;
+        cells.forEach((s, idx) => {
+            if (metaIdx.has(idx) || s === '') return;
+            const num = Number(s.replace(/,/g, ''));
+            if (Number.isFinite(num)) {
+                if (num !== 0) hasNonZeroOtherNum = true;
+            } else if (!isTemplatePlaceholder(s)) {
+                hasOtherText = true;
+            }
+        });
+
+        const otherCells = cells.filter((s, idx) => !metaIdx.has(idx) && s !== '');
+        if (seqVal === '' && nameVal === '' && isTemplatePlaceholder(unitVal) && noteVal === '' && otherCells.length > 0 && otherCells.every(s => ['初盤', '覆盤', '複盤', '抽盤'].includes(s))) {
+            return 'total';
+        }
+        if (seqVal === '' && isTemplatePlaceholder(unitVal) && noteVal === '' && hasNonZeroOtherNum && !hasOtherText) {
+            return 'total';
+        }
+        if (!hasOtherText && !hasNonZeroOtherNum && /^\d+$/.test(seqVal)) {
+            return 'template';
+        }
+        if (isTemplatePlaceholder(unitVal) && isTemplatePlaceholder(noteVal) && !hasOtherText && !hasNonZeroOtherNum) {
+            if (seqVal === '' || /^\d+$/.test(seqVal)) return 'template';
+        }
+        return 'error';
+    }
 
     let currentStore = localStorage.getItem('ikea_store_branch') || '';
     function storeKey(base) { return currentStore ? `${base}_${currentStore}` : base; }
@@ -2061,7 +2121,8 @@
 
     window.renderZoneChecklist = function() {
         scannedItems = (Array.isArray(scannedItems) ? scannedItems : Object.values(scannedItems || {})).filter(Boolean);
-        const deptZones = [...knownZones].filter(z => (zoneDepartments[z] || 'SFM') === currentDepartment);
+        const nonEmptyZoneSet = getNonEmptyZoneSet(scannedItems);
+        const deptZones = [...knownZones].filter(z => (zoneDepartments[z] || 'SFM') === currentDepartment && nonEmptyZoneSet.has(z));
         const zonesArray = window.sortZones(deptZones); 
         window.renderTabs(zonesArray, 'checklistTabsContainer', activeChecklistCategory, 'setChecklistCategory');
 
@@ -2229,8 +2290,9 @@
 
     window.renderDashboard = function() {
         scannedItems = safeScannedItems();
+        const nonEmptyZoneSet = getNonEmptyZoneSet(scannedItems);
         const container = document.getElementById('dashIssuesContainer');
-        const activeZonesArray = window.sortZones([...knownZones].filter(z => !(zoneStatus[z] && zoneStatus[z].isSkipped)));
+        const activeZonesArray = window.sortZones([...knownZones].filter(z => nonEmptyZoneSet.has(z) && !(zoneStatus[z] && zoneStatus[z].isSkipped)));
         const activeZoneSet = new Set(activeZonesArray);
         const activeItems = scannedItems.filter(i => activeZoneSet.has(i.zone));
         
@@ -2432,7 +2494,8 @@
             }
         });
 
-        const zoneAuditRows = window.sortZones([...knownZones]).map(z => {
+        const nonEmptyZoneSetForExport = getNonEmptyZoneSet(scannedItems);
+        const zoneAuditRows = window.sortZones([...knownZones].filter(z => nonEmptyZoneSetForExport.has(z) || hasZoneAuditRecord(z))).map(z => {
             const zStat = zoneStatus[z] || {};
             const s1 = getSigMeta(zStat.sign_zoneInitial);
             const s2 = getSigMeta(zStat.sign_zoneRecount);
@@ -2662,6 +2725,9 @@
                 const restZones = [];
                 const zoneDeptMap = {};
                 const parsedItems = [];
+                let skippedEmptyZones = 0;
+                let skippedTemplateRows = 0;
+                let skippedTotalRows = 0;
 
                 const settingSheetName = workbook.SheetNames.find(n => String(n).toUpperCase() === 'SETTING');
                 if (settingSheetName && workbook.Sheets[settingSheetName]) {
@@ -2711,73 +2777,100 @@
                     const upperName = safeSheetName.toUpperCase();
                     if (upperName.startsWith('REST') || upperName.startsWith('K') || upperName.startsWith('R-') || upperName.includes('廚')) {
                         targetDept = 'REST';
-                        restZones.push(safeSheetName);
                     } else if (upperName.startsWith('BIS') || upperName.startsWith('BUF') || upperName.startsWith('SFM') || upperName.startsWith('STO') || upperName.startsWith('CHE')) {
                         targetDept = 'SFM';
-                        sfmZones.push(safeSheetName);
-                    } else {
-                        if (currentDepartment === 'REST') restZones.push(safeSheetName);
-                        else sfmZones.push(safeSheetName);
                     }
-                    zoneDeptMap[safeSheetName] = targetDept;
 
-                    if (shouldImportItems) {
-                        const sheetData = XLSX.utils.sheet_to_json(workbook.Sheets[originalSheetName], { header: 1, raw: false, defval: '' });
-                        let headerIdx = -1, itemColIdx = -1, nameColIdx = -1, noteColIdx = -1, unitColIdx = -1;
-                        for (let r = 0; r < sheetData.length; r++) {
-                            if (sheetData[r]) {
-                                const tempItemIdx = sheetData[r].findIndex(cell => {
-                                    const s = String(cell || '');
-                                    return s.includes("貨號") || s.includes("編號") || s.includes("條碼");
+                    if (!shouldImportItems) {
+                        if (targetDept === 'REST') restZones.push(safeSheetName);
+                        else sfmZones.push(safeSheetName);
+                        zoneDeptMap[safeSheetName] = targetDept;
+                        return;
+                    }
+
+                    const sheetData = XLSX.utils.sheet_to_json(workbook.Sheets[originalSheetName], { header: 1, raw: false, defval: '' });
+                    let headerIdx = -1, itemColIdx = -1, nameColIdx = -1, noteColIdx = -1, unitColIdx = -1, seqColIdx = -1;
+                    for (let r = 0; r < sheetData.length; r++) {
+                        if (sheetData[r]) {
+                            const tempItemIdx = sheetData[r].findIndex(cell => {
+                                const s = String(cell || '');
+                                return s.includes("貨號") || s.includes("編號") || s.includes("條碼");
+                            });
+                            const tempNameIdx = sheetData[r].findIndex(cell => {
+                                const s = String(cell || '');
+                                return s.includes("品名") || s.includes("名稱");
+                            });
+                            if (tempItemIdx !== -1 && tempNameIdx !== -1) {
+                                headerIdx = r; itemColIdx = tempItemIdx; nameColIdx = tempNameIdx;
+                                noteColIdx = sheetData[r].findIndex(cell => String(cell || '').includes("備註"));
+                                unitColIdx = sheetData[r].findIndex(cell => String(cell || '').includes("單位"));
+                                seqColIdx = sheetData[r].findIndex(cell => {
+                                    const s = String(cell || '').trim();
+                                    return s === "序號" || s === "項次" || s.toUpperCase() === "NO" || s.toUpperCase() === "NO.";
                                 });
-                                const tempNameIdx = sheetData[r].findIndex(cell => {
-                                    const s = String(cell || '');
-                                    return s.includes("品名") || s.includes("名稱");
-                                });
-                                if (tempItemIdx !== -1 && tempNameIdx !== -1) {
-                                    headerIdx = r; itemColIdx = tempItemIdx; nameColIdx = tempNameIdx;
-                                    noteColIdx = sheetData[r].findIndex(cell => String(cell || '').includes("備註"));
-                                    unitColIdx = sheetData[r].findIndex(cell => String(cell || '').includes("單位"));
-                                    break;
-                                }
+                                break;
                             }
-                        }
-                        if (headerIdx === -1) {
-                            errors.push(`分頁「${originalSheetName}」找不到「貨號/品名」標題列，載入 0 項`);
-                            return;
-                        }
-                        for (let r = headerIdx + 1; r < sheetData.length; r++) {
-                            const row = sheetData[r];
-                            if (!row || row.every(c => String(c || '').trim() === '')) continue;
-                            const rawCode = normalizeBarcode(row[itemColIdx]);
-                            if (!rawCode || rawCode === "NaN" || rawCode === "undefined") {
-                                errors.push(`分頁「${originalSheetName}」第 ${r + 1} 列缺少貨號，已略過`);
-                                continue;
-                            }
-                            const safeCode = sanitizeFirebaseKey(rawCode);
-                            const dbInfo = mergedDb[safeCode];
-                            const rawName = row[nameColIdx] ? String(row[nameColIdx]).trim() : "";
-                            if (!dbInfo && rawName.startsWith('#')) {
-                                errors.push(`分頁「${originalSheetName}」第 ${r + 1} 列（${safeCode}）品名為公式錯誤值 ${rawName}`);
-                            }
-                            const name = dbInfo ? dbInfo.name : ((rawName && !rawName.startsWith('#')) ? rawName : "未知名稱");
-                            const rawUnit = (unitColIdx !== -1 && row[unitColIdx]) ? String(row[unitColIdx]).trim() : "";
-                            const unit = dbInfo ? dbInfo.unit : ((rawUnit && !rawUnit.startsWith('#')) ? rawUnit : "PC");
-                            const note = (noteColIdx !== -1 && row[noteColIdx]) ? String(row[noteColIdx]).trim() : "";
-                            const isDup = existingKeys.has(`${safeSheetName}__${safeCode}`);
-                            parsedItems.push({ code: safeCode, name, unit, zone: safeSheetName, note, isDup });
                         }
                     }
+                    if (headerIdx === -1) {
+                        errors.push(`分頁「${originalSheetName}」找不到「貨號/品名」標題列，已略過`);
+                        return;
+                    }
+
+                    let sheetValidCount = 0;
+                    for (let r = headerIdx + 1; r < sheetData.length; r++) {
+                        const row = sheetData[r];
+                        if (!row || row.every(c => String(c || '').trim() === '')) continue;
+                        const rawCode = normalizeBarcode(row[itemColIdx]);
+                        if (!rawCode) {
+                            const rowKind = classifyMissingCodeRow(row, { itemColIdx, nameColIdx, unitColIdx, noteColIdx, seqColIdx });
+                            if (rowKind === 'total') { skippedTotalRows++; }
+                            else if (rowKind === 'template') { skippedTemplateRows++; }
+                            else { errors.push(`分頁「${originalSheetName}」第 ${r + 1} 列缺少貨號，已略過`); }
+                            continue;
+                        }
+                        if (rawCode === "NaN" || rawCode === "undefined" || rawCode.startsWith('#')) {
+                            errors.push(`分頁「${originalSheetName}」第 ${r + 1} 列貨號異常（${rawCode}），已略過`);
+                            continue;
+                        }
+                        const safeCode = sanitizeFirebaseKey(rawCode);
+                        const dbInfo = mergedDb[safeCode];
+                        const rawName = row[nameColIdx] ? String(row[nameColIdx]).trim() : "";
+                        if (!dbInfo && rawName.startsWith('#')) {
+                            errors.push(`分頁「${originalSheetName}」第 ${r + 1} 列（${safeCode}）品名為公式錯誤值 ${rawName}`);
+                        }
+                        const name = dbInfo ? dbInfo.name : ((rawName && !rawName.startsWith('#')) ? rawName : "未知名稱");
+                        const rawUnit = (unitColIdx !== -1 && row[unitColIdx]) ? String(row[unitColIdx]).trim() : "";
+                        const unit = dbInfo ? dbInfo.unit : ((rawUnit && !rawUnit.startsWith('#')) ? rawUnit : "PC");
+                        const note = (noteColIdx !== -1 && row[noteColIdx]) ? String(row[noteColIdx]).trim() : "";
+                        const isDup = existingKeys.has(`${safeSheetName}__${safeCode}`);
+                        parsedItems.push({ code: safeCode, name, unit, zone: safeSheetName, note, isDup });
+                        sheetValidCount++;
+                    }
+
+                    if (sheetValidCount === 0) {
+                        skippedEmptyZones++;
+                        return;
+                    }
+                    if (targetDept === 'REST') restZones.push(safeSheetName);
+                    else sfmZones.push(safeSheetName);
+                    zoneDeptMap[safeSheetName] = targetDept;
                 });
 
                 const newCount = parsedItems.filter(p => !p.isDup).length;
                 const dupCount = parsedItems.filter(p => p.isDup).length;
-                pendingExcelImport = { newDbEntries, sfmZones, restZones, zoneDeptMap, parsedItems, errors, shouldImportItems };
+                pendingExcelImport = { newDbEntries, sfmZones, restZones, zoneDeptMap, parsedItems, errors, shouldImportItems, skippedEmptyZones, skippedTemplateRows, skippedTotalRows };
 
                 document.getElementById('prevNewCount').textContent = String(newCount);
                 document.getElementById('prevDupCount').textContent = String(dupCount);
                 document.getElementById('prevErrCount').textContent = String(errors.length);
-                document.getElementById('prevZoneSummary').textContent = `主檔更新：${Object.keys(newDbEntries).length} 筆｜超市與美食：${sfmZones.length} 區｜IKEA 餐廳：${restZones.length} 區`;
+                const skipParts = [];
+                if (skippedEmptyZones > 0) skipParts.push(`空盤區 ${skippedEmptyZones} 區`);
+                if (skippedTemplateRows > 0) skipParts.push(`空白範本列 ${skippedTemplateRows} 列`);
+                if (skippedTotalRows > 0) skipParts.push(`合計列 ${skippedTotalRows} 列`);
+                const summaryEl = document.getElementById('prevZoneSummary');
+                summaryEl.style.whiteSpace = 'pre-line';
+                summaryEl.textContent = `主檔更新：${Object.keys(newDbEntries).length} 筆｜超市與美食：${sfmZones.length} 區｜IKEA 餐廳：${restZones.length} 區` + (skipParts.length > 0 ? `\n（已彙總略過：${skipParts.join('、')}）` : '');
                 const errBox = document.getElementById('prevErrorList');
                 if (errors.length > 0) {
                     errBox.innerHTML = errors.slice(0, 30).map(msg => `<div>• ${escapeHtml(msg)}</div>`).join('') + (errors.length > 30 ? `<div>...還有 ${errors.length - 30} 筆</div>` : '');
@@ -2855,6 +2948,7 @@
         window.closeExcelPreviewModal();
 
         let msg = `✅ Excel 匯入完成！\n共新增 ${addedCount} 項商品。`;
+        if (plan.skippedEmptyZones > 0) msg += `\n（已略過 ${plan.skippedEmptyZones} 個無有效品項的空盤區）`;
         if (skippedProtected > 0) msg += `\n（已略過 ${skippedProtected} 筆屬於已鎖定盤區的商品）`;
         alert(msg);
 
