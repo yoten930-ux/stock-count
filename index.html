@@ -670,12 +670,182 @@
             return it;
         });
     }
+    const IDB_DB_NAME = 'sfm_stock_count_idb';
+    const IDB_DB_VERSION = 1;
+    const IDB_STORE_NAME = 'kv';
+    const IDB_LARGE_BASES = ['inventory_deptMap', 'inventory_db', 'inventory_zones', 'inventory_items', 'inventory_zoneStatus', 'inventory_history', 'inventory_outbox'];
+    let idbInstance = null;
+    let idbAvailable = (typeof indexedDB !== 'undefined');
+    let idbWriteChain = Promise.resolve();
+    let isLocalStorageReady = false;
+    let defaultSigMemoryCache = {};
+
     function warnLocalStorageQuota(err, context = '') {
         console.error(`Local storage error (${context}):`, err);
         if (!localStorageQuotaWarned) {
             localStorageQuotaWarned = true;
-            alert("⚠️ 本機儲存空間已滿或受限，離線快取無法更新！請盡快匯出 JSON 備份或保持網路連線。");
+            const pendingCount = Object.keys(pendingOutbox || {}).length;
+            const pendingHint = pendingCount > 0 ? `\n目前仍有 ${pendingCount} 筆待同步資料保留於記憶體，請勿關閉分頁！` : '';
+            const wantExport = confirm(
+                `⚠️ 本機儲存空間已滿或受限（${context || 'IndexedDB'}），離線快取未能完整寫入！${pendingHint}\n` +
+                `請保持網路連線以完成雲端同步，並建議立即匯出 JSON 備份。\n\n是否立即下載 JSON 備份檔？`
+            );
+            if (wantExport && typeof window.exportJsonData === 'function') {
+                try { window.exportJsonData(); } catch (ex) { console.error('匯出 JSON 失敗:', ex); }
+            }
         }
+    }
+
+    function openIdb() {
+        if (!idbAvailable) return Promise.resolve(null);
+        if (idbInstance) return Promise.resolve(idbInstance);
+        return new Promise((resolve) => {
+            try {
+                const req = indexedDB.open(IDB_DB_NAME, IDB_DB_VERSION);
+                req.onupgradeneeded = (ev) => {
+                    const idb = ev.target.result;
+                    if (!idb.objectStoreNames.contains(IDB_STORE_NAME)) {
+                        idb.createObjectStore(IDB_STORE_NAME);
+                    }
+                };
+                req.onsuccess = (ev) => {
+                    idbInstance = ev.target.result;
+                    idbInstance.onversionchange = () => {
+                        try { idbInstance.close(); } catch (e) {}
+                        idbInstance = null;
+                    };
+                    resolve(idbInstance);
+                };
+                req.onerror = (ev) => {
+                    idbAvailable = false;
+                    warnLocalStorageQuota(ev.target.error || new Error('IndexedDB open failed'), 'idb_open');
+                    resolve(null);
+                };
+                req.onblocked = () => {
+                    console.warn('IndexedDB open blocked by another tab');
+                    resolve(null);
+                };
+            } catch (e) {
+                idbAvailable = false;
+                warnLocalStorageQuota(e, 'idb_open');
+                resolve(null);
+            }
+        });
+    }
+
+    async function idbGet(key) {
+        const idb = await openIdb();
+        if (!idb) return undefined;
+        return new Promise((resolve, reject) => {
+            try {
+                const tx = idb.transaction(IDB_STORE_NAME, 'readonly');
+                const req = tx.objectStore(IDB_STORE_NAME).get(key);
+                req.onsuccess = () => resolve(req.result);
+                req.onerror = () => reject(req.error || new Error('IndexedDB get failed'));
+            } catch (e) { reject(e); }
+        });
+    }
+
+    function enqueueIdbWrite(taskFn, context = 'idb_write') {
+        const run = async () => {
+            const idb = await openIdb();
+            if (!idb) return false;
+            try {
+                await taskFn(idb);
+                return true;
+            } catch (e) {
+                warnLocalStorageQuota(e, context);
+                return false;
+            }
+        };
+        const p = idbWriteChain.then(run, run);
+        idbWriteChain = p.catch(() => false);
+        return p;
+    }
+
+    function flushIdbWrites() {
+        return idbWriteChain.catch(() => false);
+    }
+
+    function idbBatchWrite(entries, context = 'idb_batch') {
+        return enqueueIdbWrite((idb) => new Promise((resolve, reject) => {
+            const tx = idb.transaction(IDB_STORE_NAME, 'readwrite');
+            const store = tx.objectStore(IDB_STORE_NAME);
+            entries.forEach(([k, v]) => {
+                if (v === undefined) store.delete(k);
+                else store.put(v, k);
+            });
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => reject(tx.error || new Error('IndexedDB batch write failed'));
+            tx.onabort = () => reject(tx.error || new Error('IndexedDB batch write aborted'));
+        }), context);
+    }
+
+    async function idbBatchSetAndVerify(entries, context = 'idb_migrate') {
+        if (!entries || entries.length === 0) return true;
+        const ok = await idbBatchWrite(entries, context);
+        if (!ok) return false;
+        try {
+            for (const [k, expected] of entries) {
+                const actual = await idbGet(k);
+                if (expected === undefined) {
+                    if (actual !== undefined) return false;
+                } else {
+                    if (actual === undefined) return false;
+                    if (typeof expected === 'string' && actual !== expected) return false;
+                    if (typeof expected === 'object' && expected !== null && stableStringify(actual) !== stableStringify(expected)) return false;
+                }
+            }
+            return true;
+        } catch (e) {
+            warnLocalStorageQuota(e, context + '_verify');
+            return false;
+        }
+    }
+
+    function saveHistoryLocal() {
+        if (!currentStore || !isLocalStorageReady) return Promise.resolve(false);
+        const key = storeKey('inventory_history');
+        if (!Array.isArray(inventoryHistory) || inventoryHistory.length === 0) {
+            return idbBatchWrite([[key, undefined]], 'history_delete');
+        }
+        return idbBatchWrite([[key, cleanForFirebase(inventoryHistory)]], 'history');
+    }
+
+    async function loadDefaultSignature(key) {
+        if (!key) return '';
+        if (defaultSigMemoryCache[key] && safeSigSrc(defaultSigMemoryCache[key])) {
+            return defaultSigMemoryCache[key];
+        }
+        try {
+            const fromIdb = await idbGet(key);
+            if (fromIdb && safeSigSrc(fromIdb)) {
+                defaultSigMemoryCache[key] = fromIdb;
+                return fromIdb;
+            }
+        } catch (e) { console.error('讀取預設簽名失敗:', e); }
+        try {
+            const fromLs = localStorage.getItem(key);
+            if (fromLs && safeSigSrc(fromLs)) {
+                defaultSigMemoryCache[key] = fromLs;
+                const migrated = await idbBatchSetAndVerify([[key, fromLs]], 'sig_migrate');
+                if (migrated) {
+                    try { localStorage.removeItem(key); } catch (e) {}
+                }
+                return fromLs;
+            }
+        } catch (e) {}
+        return '';
+    }
+
+    async function saveDefaultSignature(key, dataUrl) {
+        if (!key || !safeSigSrc(dataUrl)) return false;
+        defaultSigMemoryCache[key] = dataUrl;
+        const ok = await idbBatchSetAndVerify([[key, dataUrl]], 'default_sig');
+        if (ok) {
+            try { localStorage.removeItem(key); } catch (e) {}
+        }
+        return ok;
     }
     function isPlainObject(v) { return !!v && typeof v === 'object' && !Array.isArray(v); }
     function escapeHtml(str) {
@@ -978,23 +1148,30 @@
         return { label: '✅ 已驗收', class: 'zone-badge-green', code: 'completed' };
     }
 
-    window.addEventListener('DOMContentLoaded', () => {
+    window.addEventListener('DOMContentLoaded', async () => {
         if (currentStore) {
             document.getElementById('displayStoreBranch').innerText = currentStore;
-            maybeMigrateLegacyLocalData();
-            loadPersistedDataLocalOnly();
-            loadOutboxLocal();
+            updateSyncBadge('本機資料載入中...', 'var(--ikea-yellow)');
+            await openIdb();
+            await maybeMigrateLegacyLocalData();
+            await migrateScopedLocalStorageToIdb();
+            await loadPersistedDataLocalOnly();
+            await loadOutboxLocal();
+            isLocalStorageReady = true;
+            savePersistedDataLocalOnly(); // 寫回載入時修復的 displaySeq / 重複 ID
+            if (currentUser) {
+                document.getElementById('displayOperatorName').innerText = currentUser;
+                await loadDefaultSignature(getDefaultSigKey());
+            } else {
+                setTimeout(window.setOperatorName, 800);
+            }
             window.buildZoneCategoryCache();
             document.getElementById('blindCountToggle').checked = isBlindCountMode;
             updateUI();
             updateSyncBadge('連線初始化中...', 'var(--ikea-yellow)');
             initFirebaseListeners();
-            if (currentUser) {
-                document.getElementById('displayOperatorName').innerText = currentUser;
-            } else {
-                setTimeout(window.setOperatorName, 800);
-            }
         } else {
+            isLocalStorageReady = true;
             window.updateHeaderMonth();
             document.getElementById('blindCountToggle').checked = false;
             setTimeout(window.setStoreBranch, 500);
@@ -1014,10 +1191,11 @@
         document.getElementById('storeModal').classList.add('hidden');
     }
 
-    window.selectStore = function(store) {
+    window.selectStore = async function(store) {
         if (currentStore && currentStore !== store && Object.keys(pendingOutbox).length > 0) {
             if (!confirm(`⚠️ 目前「${currentStore}」尚有 ${Object.keys(pendingOutbox).length} 筆待同步資料（已暫存於該店本機）。\n切換至「${store}」後不會自動上傳舊店資料，確定要切換嗎？`)) return;
         }
+        await flushIdbWrites();
         currentStore = store;
         localStorage.setItem('ikea_store_branch', currentStore);
         alert(`✅ 店別已設定為「${currentStore}」\n系統將為您重新載入專屬資料庫。`);
@@ -1030,6 +1208,7 @@
             currentUser = normalizeOperator(op);
             localStorage.setItem('ikea_operator_id', currentUser);
             document.getElementById('displayOperatorName').innerText = currentUser;
+            loadDefaultSignature(getDefaultSigKey());
         } else if (!currentUser) {
             alert("⚠️ 為了稽核完整性，請務必設定操作員名稱！");
         }
@@ -1130,17 +1309,37 @@
         }
     }
     function saveOutboxLocal() {
-        if (!currentStore) return;
-        try {
-            if (Object.keys(pendingOutbox).length === 0) localStorage.removeItem(storeKey('inventory_outbox'));
-            else localStorage.setItem(storeKey('inventory_outbox'), JSON.stringify(pendingOutbox));
-        } catch (e) { warnLocalStorageQuota(e, 'outbox'); }
+        if (!currentStore || !isLocalStorageReady) return Promise.resolve(false);
+        const key = storeKey('inventory_outbox');
+        if (Object.keys(pendingOutbox).length === 0) {
+            try { localStorage.removeItem(key); } catch (e) {}
+            return idbBatchWrite([[key, undefined]], 'outbox_clear');
+        }
+        const snapshot = cleanForFirebase(pendingOutbox);
+        if (!idbAvailable) {
+            try {
+                localStorage.setItem(key, JSON.stringify(snapshot));
+                return Promise.resolve(true);
+            } catch (e) {
+                warnLocalStorageQuota(e, 'outbox');
+                return Promise.resolve(false);
+            }
+        }
+        return idbBatchWrite([[key, snapshot]], 'outbox');
     }
-    function loadOutboxLocal() {
+    async function loadOutboxLocal() {
         pendingOutbox = {};
         if (!currentStore) return;
+        const key = storeKey('inventory_outbox');
         try {
-            const raw = localStorage.getItem(storeKey('inventory_outbox'));
+            const fromIdb = await idbGet(key);
+            if (isPlainObject(fromIdb)) {
+                pendingOutbox = fromIdb;
+                return;
+            }
+        } catch (e) { console.error('Outbox IDB load error:', e); }
+        try {
+            const raw = localStorage.getItem(key);
             if (raw) {
                 const parsed = JSON.parse(raw);
                 if (isPlainObject(parsed)) pendingOutbox = parsed;
@@ -1489,11 +1688,11 @@
                     historyRecordKeys = [];
                     inventoryHistory = [];
                 }
-                try { localStorage.setItem(storeKey('inventory_history'), JSON.stringify(inventoryHistory)); } catch (e) { warnLocalStorageQuota(e, 'history'); }
+                saveHistoryLocal();
             } else {
                 historyRecordKeys = [];
                 inventoryHistory = [];
-                localStorage.removeItem(storeKey('inventory_history'));
+                saveHistoryLocal();
             }
             if (!document.getElementById('tab-history').classList.contains('hidden') && document.getElementById('historyDetailView').classList.contains('hidden')) {
                 window.renderHistoryList();
@@ -1513,15 +1712,26 @@
         }
     }
 
-    function maybeMigrateLegacyLocalData() {
+    async function maybeMigrateLegacyLocalData() {
         if (!currentStore) return;
         const checkedKey = storeKey('inventory_legacy_checked');
         if (localStorage.getItem(checkedKey)) return;
-        const legacyKeys = ['inventory_month', 'inventory_deptMap', 'inventory_db', 'inventory_zones', 'inventory_items', 'inventory_zoneStatus', 'inventory_history', 'inventory_start'];
-        const hasLegacy = legacyKeys.some(k => localStorage.getItem(k) !== null);
-        const hasScoped = localStorage.getItem(storeKey('inventory_items')) !== null || localStorage.getItem(storeKey('inventory_zones')) !== null;
+        const legacyLargeKeys = ['inventory_deptMap', 'inventory_db', 'inventory_zones', 'inventory_items', 'inventory_zoneStatus', 'inventory_history'];
+        const legacySmallKeys = ['inventory_month', 'inventory_start'];
+        const allLegacyKeys = [...legacySmallKeys, ...legacyLargeKeys];
+        const hasLegacy = allLegacyKeys.some(k => localStorage.getItem(k) !== null);
+        let hasScoped = localStorage.getItem(storeKey('inventory_items')) !== null || localStorage.getItem(storeKey('inventory_zones')) !== null;
+        if (!hasScoped && idbAvailable) {
+            try {
+                const idbItems = await idbGet(storeKey('inventory_items'));
+                const idbZones = await idbGet(storeKey('inventory_zones'));
+                if ((Array.isArray(idbItems) && idbItems.length > 0) || (Array.isArray(idbZones) && idbZones.length > 0)) {
+                    hasScoped = true;
+                }
+            } catch (e) {}
+        }
         if (!hasLegacy || hasScoped) {
-            localStorage.setItem(checkedKey, '1');
+            try { localStorage.setItem(checkedKey, '1'); } catch (e) {}
             return;
         }
         let legacyItemCount = 0;
@@ -1529,34 +1739,102 @@
             const raw = JSON.parse(localStorage.getItem('inventory_items') || '[]');
             legacyItemCount = Array.isArray(raw) ? raw.length : Object.keys(raw || {}).length;
         } catch (e) {}
-        if (confirm(`ℹ️ 偵測到舊版（未分店別）的本機快取資料（約 ${legacyItemCount} 筆品項）。\n若這些資料確定屬於「${currentStore}」，請按「確定」遷移至本店快取；\n若屬於其他店別或不確定，請按「取消」忽略。`)) {
-            legacyKeys.forEach(k => {
+        if (confirm(`ℹ️ 偵測到舊版（未分店別）的本機快取資料（約 ${legacyItemCount} 筆品項）。\n若這些資料確定屬於「${currentStore}」，請按「確定」遷移至本店 IndexedDB 快取；\n若屬於其他店別或不確定，請按「取消」忽略。`)) {
+            const entries = [];
+            const migratedLargeKeys = [];
+            legacyLargeKeys.forEach(k => {
+                const raw = localStorage.getItem(k);
+                if (raw !== null) {
+                    try {
+                        entries.push([storeKey(k), JSON.parse(raw)]);
+                        migratedLargeKeys.push(k);
+                    } catch (e) { console.error(`舊版 key ${k} 解析失敗:`, e); }
+                }
+            });
+            let ok;
+            if (!idbAvailable) {
+                // IndexedDB 不可用時退回舊行為：遷移到本店 localStorage key，不遺失
+                try { entries.forEach(([k, v]) => localStorage.setItem(k, JSON.stringify(v))); ok = true; }
+                catch (e) { ok = false; }
+            } else {
+                ok = await idbBatchSetAndVerify(entries, 'legacy_migrate');
+            }
+            if (!ok) {
+                alert("⚠️ 舊版資料遷移至 IndexedDB 失敗，已保留原本機資料不刪除，請檢查儲存空間後重試。");
+                return;
+            }
+            legacySmallKeys.forEach(k => {
                 const v = localStorage.getItem(k);
                 if (v !== null) {
                     try { localStorage.setItem(storeKey(k), v); } catch (e) {}
                 }
             });
+            migratedLargeKeys.forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
+            legacySmallKeys.forEach(k => { try { localStorage.removeItem(k); } catch (e) {} });
         }
-        localStorage.setItem(checkedKey, '1');
+        try { localStorage.setItem(checkedKey, '1'); } catch (e) {}
+    }
+
+    async function migrateScopedLocalStorageToIdb() {
+        if (!currentStore || !idbAvailable) return;
+        const entries = [];
+        const keysToClean = [];
+        // 遷移所有店別的大型 key（不只目前店），否則其他店舊快取仍佔滿 localStorage。
+        // localStorage 若仍有大型 key，代表舊版或 IDB 不可用時的 fallback 寫入，視為較新，覆寫 IDB 後驗證才刪除。
+        const scopedKeys = [];
+        for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && IDB_LARGE_BASES.some(base => k.startsWith(base + '_'))) scopedKeys.push(k);
+        }
+        for (const sk of scopedKeys) {
+            const raw = localStorage.getItem(sk);
+            if (raw === null) continue;
+            try {
+                entries.push([sk, JSON.parse(raw)]);
+                keysToClean.push(sk);
+            } catch (e) {
+                console.error(`分店 key ${sk} 解析失敗，暫保留原資料:`, e);
+            }
+        }
+        if (entries.length > 0) {
+            const ok = await idbBatchSetAndVerify(entries, 'scoped_migrate');
+            if (!ok) {
+                alert("⚠️ 本機快取自動遷移至 IndexedDB 失敗，已保留舊資料以避免遺失。");
+                return;
+            }
+        }
+        keysToClean.forEach(sk => { try { localStorage.removeItem(sk); } catch (e) {} });
     }
 
     function savePersistedDataLocalOnly() {
-        if (!currentStore) return;
+        if (!currentStore || !isLocalStorageReady) return Promise.resolve(false);
         try {
             localStorage.setItem(storeKey('inventory_month'), currentInventoryMonth);
-            localStorage.setItem(storeKey('inventory_deptMap'), JSON.stringify(zoneDepartments));
-            localStorage.setItem(storeKey('inventory_db'), JSON.stringify(productDatabase));
-            localStorage.setItem(storeKey('inventory_zones'), JSON.stringify([...knownZones]));
-            localStorage.setItem(storeKey('inventory_items'), JSON.stringify(scannedItems));
-            localStorage.setItem(storeKey('inventory_zoneStatus'), JSON.stringify(zoneStatus));
             if (systemStartTime) localStorage.setItem(storeKey('inventory_start'), String(systemStartTime));
             else localStorage.removeItem(storeKey('inventory_start'));
         } catch (e) {
-            warnLocalStorageQuota(e, 'persist');
+            warnLocalStorageQuota(e, 'persist_small');
         }
+        const largeEntries = [
+            [storeKey('inventory_deptMap'), cleanForFirebase(zoneDepartments)],
+            [storeKey('inventory_db'), cleanForFirebase(productDatabase)],
+            [storeKey('inventory_zones'), [...knownZones]],
+            [storeKey('inventory_items'), cleanForFirebase(scannedItems)],
+            [storeKey('inventory_zoneStatus'), cleanForFirebase(zoneStatus)]
+        ];
+        if (!idbAvailable) {
+            try {
+                largeEntries.forEach(([k, v]) => localStorage.setItem(k, JSON.stringify(v)));
+                return Promise.resolve(true);
+            } catch (e) {
+                warnLocalStorageQuota(e, 'persist_fallback');
+                return Promise.resolve(false);
+            }
+        }
+        return idbBatchWrite(largeEntries, 'persist');
     }
 
-    function loadPersistedDataLocalOnly() {
+    async function loadPersistedDataLocalOnly() {
         knownZones = new Set();
         scannedItems = [];
         zoneDepartments = {};
@@ -1568,44 +1846,50 @@
         if (!currentStore) { window.updateHeaderMonth(); return; }
 
         const savedMonth = localStorage.getItem(storeKey('inventory_month'));
-        const savedDeptMap = localStorage.getItem(storeKey('inventory_deptMap'));
-        const savedDB = localStorage.getItem(storeKey('inventory_db'));
-        const savedZones = localStorage.getItem(storeKey('inventory_zones'));
-        const savedItems = localStorage.getItem(storeKey('inventory_items'));
-        const savedZoneStatus = localStorage.getItem(storeKey('inventory_zoneStatus'));
-        const savedHistory = localStorage.getItem(storeKey('inventory_history'));
         const savedStart = localStorage.getItem(storeKey('inventory_start'));
-
         if (savedMonth) currentInventoryMonth = savedMonth;
-        if (savedDeptMap) { try { zoneDepartments = JSON.parse(savedDeptMap) || {}; } catch (e) {} }
-        if (savedDB) { try { productDatabase = JSON.parse(savedDB) || {}; } catch (e) {} }
-        if (savedZones) {
-            try {
-                const parsedZones = JSON.parse(savedZones);
-                (Array.isArray(parsedZones) ? parsedZones : Object.entries(parsedZones || {}).map(([k, v]) => typeof v === 'string' ? v : k))
-                    .filter(Boolean).forEach(zone => knownZones.add(zone));
-            } catch (e) {}
-        }
-        if (savedItems) {
-            try {
-                const parsedItems = JSON.parse(savedItems);
-                scannedItems = ensureUniqueItemIds((Array.isArray(parsedItems) ? parsedItems : Object.values(parsedItems || {})).filter(Boolean));
-            } catch (e) {}
-        }
-        if (savedZoneStatus) { try { zoneStatus = JSON.parse(savedZoneStatus) || {}; } catch (e) {} }
-        if (savedHistory) {
-            try {
-                const parsedHistory = JSON.parse(savedHistory);
-                inventoryHistory = (Array.isArray(parsedHistory) ? parsedHistory : Object.values(parsedHistory || {})).filter(Boolean);
-                historyRecordKeys = inventoryHistory.map((_, i) => String(i));
-            } catch (e) {}
-        }
         if (savedStart) {
             const parsedStart = parseInt(savedStart, 10);
             if (!isNaN(parsedStart)) systemStartTime = parsedStart;
         }
+
+        const readLarge = async (base) => {
+            const sk = storeKey(base);
+            try {
+                const fromIdb = await idbGet(sk);
+                if (fromIdb !== undefined) return fromIdb;
+            } catch (e) { console.error(`IDB read ${sk} error:`, e); }
+            try {
+                const raw = localStorage.getItem(sk);
+                if (raw !== null) return JSON.parse(raw);
+            } catch (e) { console.error(`LS read ${sk} error:`, e); }
+            return undefined;
+        };
+
+        const [savedDeptMap, savedDB, savedZones, savedItems, savedZoneStatus, savedHistory] = await Promise.all([
+            readLarge('inventory_deptMap'),
+            readLarge('inventory_db'),
+            readLarge('inventory_zones'),
+            readLarge('inventory_items'),
+            readLarge('inventory_zoneStatus'),
+            readLarge('inventory_history')
+        ]);
+
+        if (isPlainObject(savedDeptMap)) zoneDepartments = savedDeptMap;
+        if (isPlainObject(savedDB)) productDatabase = savedDB;
+        if (savedZones) {
+            (Array.isArray(savedZones) ? savedZones : Object.entries(savedZones || {}).map(([k, v]) => typeof v === 'string' ? v : k))
+                .filter(Boolean).forEach(zone => knownZones.add(zone));
+        }
+        if (savedItems) {
+            scannedItems = ensureUniqueItemIds((Array.isArray(savedItems) ? savedItems : Object.values(savedItems || {})).filter(Boolean));
+        }
+        if (isPlainObject(savedZoneStatus)) zoneStatus = savedZoneStatus;
+        if (savedHistory) {
+            inventoryHistory = (Array.isArray(savedHistory) ? savedHistory : Object.values(savedHistory || {})).filter(Boolean);
+            historyRecordKeys = inventoryHistory.map((_, i) => String(i));
+        }
         ensureAllDisplaySeq(scannedItems);
-        try { localStorage.setItem(storeKey('inventory_items'), JSON.stringify(scannedItems)); } catch (e) { warnLocalStorageQuota(e, 'persist'); }
         captureLocalBaseSnap();
         window.updateHeaderMonth();
     }
@@ -1631,6 +1915,8 @@
         scannedItems = []; knownZones = new Set(); zoneStatus = {}; productDatabase = {}; zoneDepartments = {}; systemStartTime = null;
         const res = await syncToFirebase();
         if (res && res.ok) {
+            const flushed = await flushIdbWrites();
+            if (!flushed) alert("⚠️ 雲端已清空，但本機快取寫入失敗；重整後若舊資料再出現，請勿上傳並先匯出 JSON 備份。");
             alert("✅ 當前資料已全部清空！");
             window.location.reload();
         } else {
@@ -1650,6 +1936,7 @@
     }
 
     function syncToFirebase() {
+        if (!isLocalStorageReady) return Promise.resolve({ ok: false, reason: 'local_not_ready' });
         savePersistedDataLocalOnly(); 
         if (!currentStore) return Promise.resolve({ ok: true, count: 0 });
 
@@ -1983,7 +2270,10 @@
                 pendingOutbox = {};
                 saveOutboxLocal();
                 savePersistedDataLocalOnly();
-                localStorage.setItem(storeKey('ikea_blind_count'), isBlindCountMode);
+                saveHistoryLocal();
+                try { localStorage.setItem(storeKey('ikea_blind_count'), isBlindCountMode); } catch (e) {}
+                const flushedImport = await flushIdbWrites();
+                if (!flushedImport) { alert("⚠️ 備份已還原至雲端，但本機快取寫入失敗，請保持連線並重新整理確認資料。"); }
                 alert("✅ 完整備份還原成功！");
                 window.location.reload();
             } catch (err) {
@@ -2680,7 +2970,7 @@
             .then(() => {
                 inventoryHistory.splice(index, 1);
                 historyRecordKeys.splice(index, 1);
-                try { localStorage.setItem(storeKey('inventory_history'), JSON.stringify(inventoryHistory)); } catch (e) {}
+                saveHistoryLocal();
                 window.backToHistoryList();
                 window.renderHistoryList();
                 alert('✅ 歷史紀錄已刪除。');
@@ -3827,7 +4117,30 @@
         return true;
     }
     
-    window.openSignaturePad = function(targetId, contextType = 'item') {
+    function compressSignatureCanvas(srcCanvas) {
+        try {
+            const maxW = 480;
+            const srcW = srcCanvas.width || 400;
+            const srcH = srcCanvas.height || 200;
+            const scale = srcW > maxW ? (maxW / srcW) : 1;
+            const outW = Math.max(1, Math.round(srcW * scale));
+            const outH = Math.max(1, Math.round(srcH * scale));
+            const off = document.createElement('canvas');
+            off.width = outW;
+            off.height = outH;
+            const octx = off.getContext('2d');
+            if (!octx) return srcCanvas.toDataURL('image/jpeg', 0.45);
+            octx.fillStyle = '#ffffff';
+            octx.fillRect(0, 0, outW, outH);
+            octx.drawImage(srcCanvas, 0, 0, outW, outH);
+            return off.toDataURL('image/jpeg', 0.45);
+        } catch (e) {
+            console.error('簽名壓縮失敗，改用原畫布:', e);
+            return srcCanvas.toDataURL('image/jpeg', 0.45);
+        }
+    }
+
+    window.openSignaturePad = async function(targetId, contextType = 'item') {
         if (!requireOperator('簽名核准')) { window.isVerifying = false; window.pendingCorrectionQty = null; window.pendingCorrectionReason = ''; return; }
         if (contextType === 'zone' && !validateZoneSignatureGate(targetId)) return;
 
@@ -3840,19 +4153,18 @@
         document.getElementById('signatureModal').classList.remove('hidden');
         window.resizeCanvas();
         window.clearCanvas();
-        
+        document.getElementById('defaultSignatureSection').classList.add('hidden');
+
         const key = getDefaultSigKey();
-        const savedSig = key ? localStorage.getItem(key) : '';
+        const savedSig = key ? await loadDefaultSignature(key) : '';
         if (savedSig && safeSigSrc(savedSig)) {
             document.getElementById('defaultSignatureSection').classList.remove('hidden');
-        } else {
-            document.getElementById('defaultSignatureSection').classList.add('hidden');
         }
     }
 
-    window.useDefaultSignature = function() {
+    window.useDefaultSignature = async function() {
         const key = getDefaultSigKey();
-        const savedSig = key ? localStorage.getItem(key) : '';
+        const savedSig = key ? await loadDefaultSignature(key) : '';
         if (!savedSig || !safeSigSrc(savedSig)) {
             alert("找不到您個人的預設簽名，請先手動簽名並儲存！");
             return;
@@ -3871,16 +4183,20 @@
     
     window.saveSignature = function() {
         if (!hasSignatureDrawn) { alert("⚠️ 請先在簽名框內簽名，不可送出空白簽名！"); return; }
-        window.applySignature(canvas.toDataURL('image/jpeg', 0.5));
+        window.applySignature(compressSignatureCanvas(canvas));
         window.closeSignaturePad();
     }
-    window.saveAsDefaultSignature = function() {
+    window.saveAsDefaultSignature = async function() {
         if (!hasSignatureDrawn) { alert("⚠️ 請先在簽名框內簽名，不可儲存空白簽名！"); return; }
         if (!requireOperator('儲存預設簽名')) return;
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.5);
+        const dataUrl = compressSignatureCanvas(canvas);
         const key = getDefaultSigKey();
-        try { if (key) localStorage.setItem(key, dataUrl); } catch (e) {}
-        alert(`已存為「${currentUser}」的個人預設簽名！(此設定只保留於本裝置)`);
+        const saved = key ? await saveDefaultSignature(key, dataUrl) : false;
+        if (saved) {
+            alert(`已存為「${currentUser}」的個人預設簽名！(此設定只保留於本裝置 IndexedDB)`);
+        } else {
+            alert(`⚠️ 個人預設簽名無法寫入本機資料庫（本次簽名仍會套用，但下次重開需重新簽名）。`);
+        }
         window.applySignature(dataUrl);
         window.closeSignaturePad();
     }
